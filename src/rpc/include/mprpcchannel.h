@@ -9,6 +9,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <random>  // 包含 std::uniform_int_distribution 类型的头文件
 #include <string>
 #include <unordered_map>
@@ -27,6 +28,7 @@ class MprpcChannel : public google::protobuf::RpcChannel {
 
  private:
   int m_clientFd;
+  std::mutex m_mutex;  // one call at a time: the socket carries no request IDs
   const std::string m_ip;  //保存ip和端口，如果断了可以尝试重连
   const uint16_t m_port;
   /// @brief 连接ip和端口,并设置m_clientFd

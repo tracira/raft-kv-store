@@ -2,6 +2,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <cerrno>
 #include <string>
@@ -10,43 +11,53 @@
 #include "util.h"
 
 /*
-header_size + service_name method_name args_size + args
+request:  length(4 bytes) + header_size(varint) + header{service_name, method_name, args_size} + args
+response: length(4 bytes) + response
+Lengths are in network byte order.
 */
+
+namespace {
+constexpr uint32_t kMaxFrameBytes = 64 * 1024 * 1024;
+constexpr int kSocketTimeoutSeconds = 2;  // longer than CONSENSUS_TIMEOUT
+
+bool sendAll(int fd, const std::string& data) {
+  size_t sent = 0;
+  while (sent < data.size()) {
+    ssize_t n = send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return false;
+    sent += n;
+  }
+  return true;
+}
+
+bool recvAll(int fd, char* buf, size_t size) {
+  size_t received = 0;
+  while (received < size) {
+    ssize_t n = recv(fd, buf + received, size - received, 0);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return false;  // closed, timed out or failed
+    received += n;
+  }
+  return true;
+}
+}  // namespace
+
 // 所有通过stub代理对象调用的rpc方法，都会走到这里了，
 // 统一通过rpcChannel来调用方法
 // 统一做rpc方法调用的数据数据序列化和网络发送
 void MprpcChannel::CallMethod(const google::protobuf::MethodDescriptor* method,
                               google::protobuf::RpcController* controller, const google::protobuf::Message* request,
                               google::protobuf::Message* response, google::protobuf::Closure* done) {
-  if (m_clientFd == -1) {
-    std::string errMsg;
-    bool rt = newConnect(m_ip.c_str(), m_port, &errMsg);
-    if (!rt) {
-      DPrintf("[func-MprpcChannel::CallMethod]重连接ip：{%s} port{%d}失败", m_ip.c_str(), m_port);
-      controller->SetFailed(errMsg);
-      return;
-    } else {
-      DPrintf("[func-MprpcChannel::CallMethod]连接ip：{%s} port{%d}成功", m_ip.c_str(), m_port);
-    }
-  }
-
-  const google::protobuf::ServiceDescriptor* sd = method->service();
-  std::string service_name = sd->name();     // service_name
-  std::string method_name = method->name();  // method_name
-
-  // 获取参数的序列化字符串长度 args_size
-  uint32_t args_size{};
   std::string args_str;
-  if (request->SerializeToString(&args_str)) {
-    args_size = args_str.size();
-  } else {
+  if (!request->SerializeToString(&args_str)) {
     controller->SetFailed("serialize request error!");
     return;
   }
   RPC::RpcHeader rpcHeader;
-  rpcHeader.set_service_name(service_name);
-  rpcHeader.set_method_name(method_name);
-  rpcHeader.set_args_size(args_size);
+  rpcHeader.set_service_name(method->service()->name());
+  rpcHeader.set_method_name(method->name());
+  rpcHeader.set_args_size(args_str.size());
 
   std::string rpc_header_str;
   if (!rpcHeader.SerializeToString(&rpc_header_str)) {
@@ -54,73 +65,60 @@ void MprpcChannel::CallMethod(const google::protobuf::MethodDescriptor* method,
     return;
   }
 
-  // 使用protobuf的CodedOutputStream来构建发送的数据流
-  std::string send_rpc_str;  // 用来存储最终发送的数据
+  std::string body;
   {
-    // 创建一个StringOutputStream用于写入send_rpc_str
-    google::protobuf::io::StringOutputStream string_output(&send_rpc_str);
+    google::protobuf::io::StringOutputStream string_output(&body);
     google::protobuf::io::CodedOutputStream coded_output(&string_output);
-
-    // 先写入header的长度（变长编码）
     coded_output.WriteVarint32(static_cast<uint32_t>(rpc_header_str.size()));
-
-    // 不需要手动写入header_size，因为上面的WriteVarint32已经包含了header的长度信息
-    // 然后写入rpc_header本身
     coded_output.WriteString(rpc_header_str);
   }
+  body += args_str;
 
-  // 最后，将请求参数附加到send_rpc_str后面
-  send_rpc_str += args_str;
+  const uint32_t length = htonl(static_cast<uint32_t>(body.size()));
+  std::string frame(reinterpret_cast<const char*>(&length), sizeof(length));
+  frame += body;
 
-  // 打印调试信息
-  //    std::cout << "============================================" << std::endl;
-  //    std::cout << "header_size: " << header_size << std::endl;
-  //    std::cout << "rpc_header_str: " << rpc_header_str << std::endl;
-  //    std::cout << "service_name: " << service_name << std::endl;
-  //    std::cout << "method_name: " << method_name << std::endl;
-  //    std::cout << "args_str: " << args_str << std::endl;
-  //    std::cout << "============================================" << std::endl;
+  std::lock_guard<std::mutex> lock(m_mutex);
+  auto fail = [this, controller](const std::string& reason) {
+    if (m_clientFd != -1) {
+      close(m_clientFd);
+      m_clientFd = -1;
+    }
+    controller->SetFailed(reason);
+  };
 
-  // 发送rpc请求
-  //失败会重试连接再发送，重试连接失败会直接return
-  while (-1 == send(m_clientFd, send_rpc_str.c_str(), send_rpc_str.size(), 0)) {
-    char errtxt[512] = {0};
-    sprintf(errtxt, "send error! errno:%d", errno);
-    std::cout << "尝试重新连接，对方ip：" << m_ip << " 对方端口" << m_port << std::endl;
+  std::string errMsg;
+  if (m_clientFd == -1 && !newConnect(m_ip.c_str(), m_port, &errMsg)) {
+    fail(errMsg);
+    return;
+  }
+  // A send failure usually means the old connection died: reconnect once.
+  if (!sendAll(m_clientFd, frame)) {
     close(m_clientFd);
     m_clientFd = -1;
-    std::string errMsg;
-    bool rt = newConnect(m_ip.c_str(), m_port, &errMsg);
-    if (!rt) {
-      controller->SetFailed(errMsg);
+    if (!newConnect(m_ip.c_str(), m_port, &errMsg) || !sendAll(m_clientFd, frame)) {
+      fail("send error");
       return;
     }
   }
-  /*
-  从时间节点来说，这里将请求发送过去之后rpc服务的提供者就会开始处理，返回的时候就代表着已经返回响应了
-  */
 
-  // 接收rpc请求的响应值
-  char recv_buf[1024] = {0};
-  int recv_size = 0;
-  if (-1 == (recv_size = recv(m_clientFd, recv_buf, 1024, 0))) {
-    close(m_clientFd);
-    m_clientFd = -1;
-    char errtxt[512] = {0};
-    sprintf(errtxt, "recv error! errno:%d", errno);
-    controller->SetFailed(errtxt);
+  uint32_t replyLength = 0;
+  if (!recvAll(m_clientFd, reinterpret_cast<char*>(&replyLength), sizeof(replyLength))) {
+    fail("recv error");
     return;
   }
-
-  // 反序列化rpc调用的响应数据
-  // std::string response_str(recv_buf, 0, recv_size); //
-  // bug：出现问题，recv_buf中遇到\0后面的数据就存不下来了，导致反序列化失败 if
-  // (!response->ParseFromString(response_str))
-  if (!response->ParseFromArray(recv_buf, recv_size)) {
-    char errtxt[1050] = {0};
-    sprintf(errtxt, "parse error! response_str:%s", recv_buf);
-    controller->SetFailed(errtxt);
+  replyLength = ntohl(replyLength);
+  if (replyLength > kMaxFrameBytes) {
+    fail("reply too large");
     return;
+  }
+  std::string reply(replyLength, '\0');
+  if (replyLength > 0 && !recvAll(m_clientFd, &reply[0], reply.size())) {
+    fail("recv error");
+    return;
+  }
+  if (!response->ParseFromString(reply)) {
+    fail("parse error");
   }
 }
 
@@ -133,6 +131,11 @@ bool MprpcChannel::newConnect(const char* ip, uint16_t port, string* errMsg) {
     *errMsg = errtxt;
     return false;
   }
+
+  // Never block forever on an unreachable peer. On Linux the send timeout also bounds connect().
+  timeval timeout{kSocketTimeoutSeconds, 0};
+  setsockopt(clientfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+  setsockopt(clientfd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
 
   struct sockaddr_in server_addr;
   server_addr.sin_family = AF_INET;

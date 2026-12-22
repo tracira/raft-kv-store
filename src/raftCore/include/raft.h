@@ -5,6 +5,7 @@
 #include <boost/serialization/vector.hpp>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -34,6 +35,9 @@ constexpr int Normal = 3;
 class Raft : public raftRpcProctoc::raftRpc {
  private:
   std::mutex m_mtx;
+  std::condition_variable m_replicateCv;  // new entries to send, or leadership just won
+  std::condition_variable m_applyCv;      // commit index advanced
+  std::vector<bool> m_sendNow;            // send one AppendEntries at once, even without new entries
   std::vector<std::shared_ptr<RaftRpcUtil>> m_peers;
   std::shared_ptr<Persister> m_persister;
   int m_me;
@@ -74,10 +78,11 @@ class Raft : public raftRpcProctoc::raftRpc {
   void applierTicker();
   bool CondInstallSnapshot(int lastIncludedTerm, int lastIncludedIndex, std::string snapshot);
   void doElection();
-  /**
-   * \brief 发起心跳，只有leader才需要发起心跳
-   */
-  void doHeartBeat();
+  // Leader only, one thread per follower: replicate new entries immediately, heartbeat when idle.
+  void replicatorLoop(int server);
+  void handleAppendEntriesReply(int server, const raftRpcProctoc::AppendEntriesArgs &args,
+                                const raftRpcProctoc::AppendEntriesReply &reply);
+  void advanceCommitIndex();
   // 每隔一段时间检查睡眠时间内有没有重置定时器，没有则说明超时了
   // 如果有则设置合适睡眠时间：睡眠到重置时间+超时时间
   void electionTimeOutTicker();
@@ -87,9 +92,7 @@ class Raft : public raftRpcProctoc::raftRpc {
   void GetState(int *term, bool *isLeader);
   void InstallSnapshot(const raftRpcProctoc::InstallSnapshotRequest *args,
                        raftRpcProctoc::InstallSnapshotResponse *reply);
-  void leaderHearBeatTicker();
-  void leaderSendSnapShot(int server);
-  void leaderUpdateCommitIndex();
+  bool leaderSendSnapShot(int server);
   bool matchLog(int logIndex, int logTerm);
   void persist();
   void RequestVote(const raftRpcProctoc::RequestVoteArgs *args, raftRpcProctoc::RequestVoteReply *reply);
@@ -103,8 +106,6 @@ class Raft : public raftRpcProctoc::raftRpc {
 
   bool sendRequestVote(int server, std::shared_ptr<raftRpcProctoc::RequestVoteArgs> args,
                        std::shared_ptr<raftRpcProctoc::RequestVoteReply> reply, std::shared_ptr<int> votedNum);
-  bool sendAppendEntries(int server, std::shared_ptr<raftRpcProctoc::AppendEntriesArgs> args,
-                         std::shared_ptr<raftRpcProctoc::AppendEntriesReply> reply, std::shared_ptr<int> appendNums);
 
   // rf.applyChan <- msg //不拿锁执行  可以单独创建一个线程执行，但是为了同意使用std:thread
   // ，避免使用pthread_create，因此专门写一个函数来执行

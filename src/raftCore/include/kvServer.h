@@ -15,6 +15,8 @@
 #include <boost/serialization/serialization.hpp>
 #include <boost/serialization/unordered_map.hpp>
 #include <boost/serialization/vector.hpp>
+#include <chrono>
+#include <functional>
 #include <iostream>
 #include <mutex>
 #include <unordered_map>
@@ -35,8 +37,17 @@ class KvServer : raftKVRpcProctoc::kvServerRpc {
   SkipList<std::string, std::string> m_skipList;
   std::unordered_map<std::string, std::string> m_kvDB;
 
-  std::unordered_map<int, LockQueue<Op> *> waitApplyCh;
-  // index(raft) -> chan  //？？？字段含义   waitApplyCh是一个map，键是int，值是Op类型的管道
+  // A client request waiting for its log entry to be applied.
+  struct PendingRequest {
+    std::function<void(const Op *)> finish;  // nullptr argument: timed out or replaced
+    std::chrono::steady_clock::time_point deadline;
+  };
+  std::mutex m_pendingMtx;  // taken before Raft's lock, never while holding m_mtx
+  std::unordered_map<int, PendingRequest> m_pending;  // raft log index -> request
+
+  bool Submit(Op op, std::function<void(const Op *)> finish);
+  void CompletePending(int raftIndex, const Op &op);
+  void ExpirePendingLoop();
 
   std::unordered_map<std::string, int> m_lastRequestId;  // clientid -> requestID  //一个kV服务器可能连接多个client
 
@@ -58,9 +69,6 @@ class KvServer : raftKVRpcProctoc::kvServerRpc {
 
   void ExecutePutOpOnKVDB(Op op);
 
-  void Get(const raftKVRpcProctoc::GetArgs *args,
-           raftKVRpcProctoc::GetReply
-               *reply);  //将 GetArgs 改为rpc调用的，因为是远程客户端，即服务器宕机对客户端来说是无感的
   /**
    * 從raft節點中獲取消息  （不要誤以爲是執行【GET】命令）
    * @param message
@@ -69,15 +77,10 @@ class KvServer : raftKVRpcProctoc::kvServerRpc {
 
   bool ifRequestDuplicate(std::string ClientId, int RequestId);
 
-  // clerk 使用RPC远程调用
-  void PutAppend(const raftKVRpcProctoc::PutAppendArgs *args, raftKVRpcProctoc::PutAppendReply *reply);
-
   ////一直等待raft传来的applyCh
   void ReadRaftApplyCommandLoop();
 
   void ReadSnapShotToInstall(std::string snapshot);
-
-  bool SendMessageToWaitChan(const Op &op, int raftIndex);
 
   // 检查是否需要制作快照，需要的话就向raft之下制作快照
   void IfNeedToSendSnapShotCommand(int raftIndex, int proportion);

@@ -69,10 +69,6 @@ docker run --rm -e CLIENTS=16 -e CHAOS_TRIALS=1 -e TRIALS=3 kv-bench
 
 - Tested on a single machine only. Real network latency and network partitions are not covered.
 - State is not fsynced and a restarted node loses its persisted state, so crashed nodes cannot safely rejoin.
-- The stale-read check is a sanity check, not a linearizability proof.
-- Every read goes through the log. ReadIndex and lease reads are not implemented.
-- Client IDs come from an unseeded `rand()`, so separate client processes can collide.
 
-## Credits
 
-Built on [youngyangyang04/KVstorageBaseRaft-cpp](https://github.com/youngyangyang04/KVstorageBaseRaft-cpp).
+

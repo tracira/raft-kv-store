@@ -4,6 +4,7 @@
 #include <unistd.h>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <string>
 #include "rpcheader.pb.h"
 #include "util.h"
@@ -131,8 +132,21 @@ std::string   insert和copy方法
 // 这里来的肯定是一个远程调用请求
 // 因此本函数需要：解析请求，根据服务名，方法名，参数，来调用service的来callmethod来调用本地的业务
 void RpcProvider::OnMessage(const muduo::net::TcpConnectionPtr &conn, muduo::net::Buffer *buffer, muduo::Timestamp) {
+  // A single read can hold part of a request, or several of them.
+  while (buffer->readableBytes() >= sizeof(int32_t)) {
+    const uint32_t length = static_cast<uint32_t>(buffer->peekInt32());
+    if (length > 64 * 1024 * 1024) {
+      conn->shutdown();
+      return;
+    }
+    if (buffer->readableBytes() < sizeof(int32_t) + length) return;  // wait for the rest
+    buffer->retrieveInt32();
+    HandleRequest(conn, buffer->retrieveAsString(length));
+  }
+}
+
+void RpcProvider::HandleRequest(const muduo::net::TcpConnectionPtr &conn, const std::string &recv_buf) {
   // 网络上接收的远程rpc调用请求的字符流    Login args
-  std::string recv_buf = buffer->retrieveAllAsString();
 
   // 使用protobuf的CodedInputStream来解析数据流
   google::protobuf::io::ArrayInputStream array_input(recv_buf.data(), recv_buf.size());
@@ -205,7 +219,7 @@ void RpcProvider::OnMessage(const muduo::net::TcpConnectionPtr &conn, muduo::net
   const google::protobuf::MethodDescriptor *method = mit->second;  // 获取method对象  Login
 
   // 生成rpc方法调用的请求request和响应response参数,由于是rpc的请求，因此请求需要通过request来序列化
-  google::protobuf::Message *request = service->GetRequestPrototype(method).New();
+  std::unique_ptr<google::protobuf::Message> request(service->GetRequestPrototype(method).New());
   if (!request->ParseFromString(args_str)) {
     std::cout << "request parse error, content:" << args_str << std::endl;
     return;
@@ -215,7 +229,7 @@ void RpcProvider::OnMessage(const muduo::net::TcpConnectionPtr &conn, muduo::net
   // 给下面的method方法的调用，绑定一个Closure的回调函数
   // closure是执行完本地方法之后会发生的回调，因此需要完成序列化和反向发送请求的操作
   google::protobuf::Closure *done =
-      google::protobuf::NewCallback<RpcProvider, const muduo::net::TcpConnectionPtr &, google::protobuf::Message *>(
+      google::protobuf::NewCallback<RpcProvider, muduo::net::TcpConnectionPtr, google::protobuf::Message *>(
           this, &RpcProvider::SendRpcResponse, conn, response);
 
   // 在框架上根据远端rpc请求，调用当前rpc节点上发布的方法
@@ -231,16 +245,20 @@ void RpcProvider::OnMessage(const muduo::net::TcpConnectionPtr &conn, muduo::net
   真的是妙呀
   */
   //真正调用方法
-  service->CallMethod(method, nullptr, request, response, done);
+  // Handlers copy what they need from the request before returning; the response lives until done runs.
+  service->CallMethod(method, nullptr, request.get(), response, done);
 }
 
 // Closure的回调操作，用于序列化rpc的响应和网络发送,发送响应回去
-void RpcProvider::SendRpcResponse(const muduo::net::TcpConnectionPtr &conn, google::protobuf::Message *response) {
+void RpcProvider::SendRpcResponse(muduo::net::TcpConnectionPtr conn, google::protobuf::Message *response) {
+  std::unique_ptr<google::protobuf::Message> owned(response);
   std::string response_str;
   if (response->SerializeToString(&response_str))  // response进行序列化
   {
     // 序列化成功后，通过网络把rpc方法执行的结果发送会rpc的调用方
-    conn->send(response_str);
+    const uint32_t length = htonl(static_cast<uint32_t>(response_str.size()));
+    std::string frame(reinterpret_cast<const char *>(&length), sizeof(length));
+    conn->send(frame + response_str);  // thread safe in muduo
   } else {
     std::cout << "serialize response_str error!" << std::endl;
   }

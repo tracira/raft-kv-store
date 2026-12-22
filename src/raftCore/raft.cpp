@@ -58,7 +58,7 @@ void Raft::AppendEntries1(const raftRpcProctoc::AppendEntriesArgs* args, raftRpc
         m_lastSnapshotIncludeIndex +
         1);  // todo 如果想直接弄到最新好像不对，因为是从后慢慢往前匹配的，这里不匹配说明后面的都不匹配
     //  DPrintf("[func-AppendEntries-rf{%v}] 拒绝了节点{%v}，因为log太老，返回值：{%v}\n", rf.me, args.LeaderId, reply)
-    //  return
+    return;  // matchLog below would assert on an index that is already in the snapshot
   }
   //	本机日志有那么长，冲突(same index,different term),截断日志
   // 注意：这里目前当args.PrevLogIndex == rf.lastSnapshotIncludeIndex与不等的时候要分开考虑，可以看看能不能优化这块
@@ -89,8 +89,9 @@ void Raft::AppendEntries1(const raftRpcProctoc::AppendEntriesArgs* args, raftRpc
                                  log.command()));
         }
         if (m_logs[getSlicesIndexFromLogIndex(log.logindex())].logterm() != log.logterm()) {
-          //不匹配就更新
-          m_logs[getSlicesIndexFromLogIndex(log.logindex())] = log;
+          // A conflicting entry invalidates everything after it (Raft paper, Figure 2).
+          m_logs.resize(getSlicesIndexFromLogIndex(log.logindex()));
+          m_logs.push_back(log);
         }
       }
     }
@@ -106,9 +107,11 @@ void Raft::AppendEntries1(const raftRpcProctoc::AppendEntriesArgs* args, raftRpc
     //	fmt.Printf("[func-AppendEntries  rf:{%v}] ] : args.term:%v, rf.term:%v  ,rf.logs的长度：%v\n", rf.me, args.Term,
     // rf.currentTerm, len(rf.logs))
     // }
-    if (args->leadercommit() > m_commitIndex) {
-      m_commitIndex = std::min(args->leadercommit(), getLastLogIndex());
-      // 这个地方不能无脑跟上getLastLogIndex()，因为可能存在args->leadercommit()落后于 getLastLogIndex()的情况
+    // Only entries verified by this request are known to match the leader's log.
+    const int newCommit = std::min<int>(args->leadercommit(), args->prevlogindex() + args->entries_size());
+    if (newCommit > m_commitIndex) {
+      m_commitIndex = newCommit;
+      m_applyCv.notify_one();
     }
 
     // 领导会一次发送完所有的日志
@@ -154,23 +157,16 @@ void Raft::AppendEntries1(const raftRpcProctoc::AppendEntriesArgs* args, raftRpc
 
 void Raft::applierTicker() {
   while (true) {
-    m_mtx.lock();
-    if (m_status == Leader) {
-      DPrintf("[Raft::applierTicker() - raft{%d}]  m_lastApplied{%d}   m_commitIndex{%d}", m_me, m_lastApplied,
-              m_commitIndex);
-    }
-    auto applyMsgs = getApplyLogs();
-    m_mtx.unlock();
-    //使用匿名函数是因为传递管道的时候不用拿锁
-    // todo:好像必须拿锁，因为不拿锁的话如果调用多次applyLog函数，可能会导致应用的顺序不一样
-    if (!applyMsgs.empty()) {
-      DPrintf("[func- Raft::applierTicker()-raft{%d}] 向kvserver報告的applyMsgs長度爲：{%d}", m_me, applyMsgs.size());
+    std::vector<ApplyMsg> applyMsgs;
+    {
+      std::unique_lock<std::mutex> lock(m_mtx);
+      m_applyCv.wait_for(lock, std::chrono::milliseconds(ApplyInterval),
+                         [this] { return m_lastApplied < m_commitIndex; });
+      applyMsgs = getApplyLogs();
     }
     for (auto& message : applyMsgs) {
       applyChan->Push(message);
     }
-    // usleep(1000 * ApplyInterval);
-    sleepNMilliseconds(ApplyInterval);
   }
 }
 
@@ -244,69 +240,88 @@ void Raft::doElection() {
   }
 }
 
-void Raft::doHeartBeat() {
-  std::lock_guard<std::mutex> g(m_mtx);
-
-  if (m_status == Leader) {
-    DPrintf("[func-Raft::doHeartBeat()-Leader: {%d}] Leader的心跳定时器触发了且拿到mutex，开始发送AE\n", m_me);
-    auto appendNums = std::make_shared<int>(1);  //正确返回的节点的数量
-
-    //对Follower（除了自己外的所有节点发送AE）
-    // todo 这里肯定是要修改的，最好使用一个单独的goruntime来负责管理发送log，因为后面的log发送涉及优化之类的
-    //最少要单独写一个函数来管理，而不是在这一坨
-    for (int i = 0; i < m_peers.size(); i++) {
-      if (i == m_me) {
-        continue;
-      }
-      DPrintf("[func-Raft::doHeartBeat()-Leader: {%d}] Leader的心跳定时器触发了 index:{%d}\n", m_me, i);
-      myAssert(m_nextIndex[i] >= 1, format("rf.nextIndex[%d] = {%d}", i, m_nextIndex[i]));
-      //日志压缩加入后要判断是发送快照还是发送AE
-      if (m_nextIndex[i] <= m_lastSnapshotIncludeIndex) {
-        //                        DPrintf("[func-ticker()-rf{%v}]rf.nextIndex[%v] {%v} <=
-        //                        rf.lastSnapshotIncludeIndex{%v},so leaderSendSnapShot", rf.me, i, rf.nextIndex[i],
-        //                        rf.lastSnapshotIncludeIndex)
-        std::thread t(&Raft::leaderSendSnapShot, this, i);  // 创建新线程并执行b函数，并传递参数
-        t.detach();
-        continue;
-      }
-      //构造发送值
-      int preLogIndex = -1;
-      int PrevLogTerm = -1;
-      getPrevLogInfo(i, &preLogIndex, &PrevLogTerm);
-      std::shared_ptr<raftRpcProctoc::AppendEntriesArgs> appendEntriesArgs =
-          std::make_shared<raftRpcProctoc::AppendEntriesArgs>();
-      appendEntriesArgs->set_term(m_currentTerm);
-      appendEntriesArgs->set_leaderid(m_me);
-      appendEntriesArgs->set_prevlogindex(preLogIndex);
-      appendEntriesArgs->set_prevlogterm(PrevLogTerm);
-      appendEntriesArgs->clear_entries();
-      appendEntriesArgs->set_leadercommit(m_commitIndex);
-      if (preLogIndex != m_lastSnapshotIncludeIndex) {
-        for (int j = getSlicesIndexFromLogIndex(preLogIndex) + 1; j < m_logs.size(); ++j) {
-          raftRpcProctoc::LogEntry* sendEntryPtr = appendEntriesArgs->add_entries();
-          *sendEntryPtr = m_logs[j];  //=是可以点进去的，可以点进去看下protobuf如何重写这个的
-        }
+// Entries that arrive while an RPC is in flight go out together in the next one.
+void Raft::replicatorLoop(int server) {
+  while (true) {
+    raftRpcProctoc::AppendEntriesArgs args;
+    bool sendSnapshot = false;
+    {
+      std::unique_lock<std::mutex> lock(m_mtx);
+      m_replicateCv.wait_for(lock, std::chrono::milliseconds(HeartBeatTimeout), [this, server] {
+        return m_status == Leader && (m_sendNow[server] || m_nextIndex[server] <= getLastLogIndex());
+      });
+      if (m_status != Leader) continue;
+      m_sendNow[server] = false;
+      // 日志压缩加入后要判断是发送快照还是发送AE
+      if (m_nextIndex[server] <= m_lastSnapshotIncludeIndex) {
+        sendSnapshot = true;
       } else {
-        for (const auto& item : m_logs) {
-          raftRpcProctoc::LogEntry* sendEntryPtr = appendEntriesArgs->add_entries();
-          *sendEntryPtr = item;  //=是可以点进去的，可以点进去看下protobuf如何重写这个的
+        int prevLogIndex = -1;
+        int prevLogTerm = -1;
+        getPrevLogInfo(server, &prevLogIndex, &prevLogTerm);
+        args.set_term(m_currentTerm);
+        args.set_leaderid(m_me);
+        args.set_prevlogindex(prevLogIndex);
+        args.set_prevlogterm(prevLogTerm);
+        args.set_leadercommit(m_commitIndex);
+        for (int index = prevLogIndex + 1; index <= getLastLogIndex(); ++index) {
+          *args.add_entries() = m_logs[getSlicesIndexFromLogIndex(index)];
         }
       }
-      int lastLogIndex = getLastLogIndex();
-      // leader对每个节点发送的日志长短不一，但是都保证从prevIndex发送直到最后
-      myAssert(appendEntriesArgs->prevlogindex() + appendEntriesArgs->entries_size() == lastLogIndex,
-               format("appendEntriesArgs.PrevLogIndex{%d}+len(appendEntriesArgs.Entries){%d} != lastLogIndex{%d}",
-                      appendEntriesArgs->prevlogindex(), appendEntriesArgs->entries_size(), lastLogIndex));
-      //构造返回值
-      const std::shared_ptr<raftRpcProctoc::AppendEntriesReply> appendEntriesReply =
-          std::make_shared<raftRpcProctoc::AppendEntriesReply>();
-      appendEntriesReply->set_appstate(Disconnected);
-
-      std::thread t(&Raft::sendAppendEntries, this, i, appendEntriesArgs, appendEntriesReply,
-                    appendNums);  // 创建新线程并执行b函数，并传递参数
-      t.detach();
     }
-    m_lastResetHearBeatTime = now();  // leader发送心跳，就不是随机时间了
+
+    bool ok = false;
+    if (sendSnapshot) {
+      ok = leaderSendSnapShot(server);
+    } else {
+      raftRpcProctoc::AppendEntriesReply reply;
+      ok = m_peers[server]->AppendEntries(&args, &reply);
+      if (ok) handleAppendEntriesReply(server, args, reply);
+    }
+    if (!ok) {  // peer unreachable: do not spin
+      std::this_thread::sleep_for(std::chrono::milliseconds(HeartBeatTimeout));
+    }
+  }
+}
+
+void Raft::handleAppendEntriesReply(int server, const raftRpcProctoc::AppendEntriesArgs& args,
+                                    const raftRpcProctoc::AppendEntriesReply& reply) {
+  std::lock_guard<std::mutex> lock(m_mtx);
+  // 对于rpc通信，无论什么时候都要检查term
+  if (reply.term() > m_currentTerm) {
+    m_status = Follower;
+    m_currentTerm = reply.term();
+    m_votedFor = -1;
+    persist();
+    return;
+  }
+  // Ignore replies to requests sent in an earlier term.
+  if (m_status != Leader || args.term() != m_currentTerm || reply.term() != m_currentTerm) return;
+
+  if (!reply.success()) {
+    if (reply.updatenextindex() != -100) {
+      m_nextIndex[server] = std::max(1, std::min<int>(reply.updatenextindex(), getLastLogIndex() + 1));
+    }
+    return;
+  }
+  m_matchIndex[server] = std::max<int>(m_matchIndex[server], args.prevlogindex() + args.entries_size());
+  m_nextIndex[server] = m_matchIndex[server] + 1;
+  advanceCommitIndex();
+}
+
+// Caller holds m_mtx. Only entries of the current term are committed by counting replicas (Raft paper, 5.4.2).
+void Raft::advanceCommitIndex() {
+  for (int index = getLastLogIndex(); index > m_commitIndex && index > m_lastSnapshotIncludeIndex; --index) {
+    if (getLogTermFromLogIndex(index) != m_currentTerm) return;
+    size_t replicas = 1;  // the leader itself
+    for (int i = 0; i < static_cast<int>(m_peers.size()); ++i) {
+      if (i != m_me && m_matchIndex[i] >= index) ++replicas;
+    }
+    if (replicas > m_peers.size() / 2) {
+      m_commitIndex = index;
+      m_applyCv.notify_one();
+      return;
+    }
   }
 }
 
@@ -317,8 +332,8 @@ void Raft::electionTimeOutTicker() {
      * 如果不睡眠，那么对于leader，这个函数会一直空转，浪费cpu。且加入协程之后，空转会导致其他协程无法运行，对于时间敏感的AE，会导致心跳无法正常发送导致异常
      */
     while (m_status == Leader) {
-      usleep(
-          HeartBeatTimeout);  //定时时间没有严谨设置，因为HeartBeatTimeout比选举超时一般小一个数量级，因此就设置为HeartBeatTimeout了
+      usleep(1000 *
+             HeartBeatTimeout);  //定时时间没有严谨设置，因为HeartBeatTimeout比选举超时一般小一个数量级，因此就设置为HeartBeatTimeout了
     }
     std::chrono::duration<signed long int, std::ratio<1, 1000000000>> suitableSleepTime{};
     std::chrono::system_clock::time_point wakeTime{};
@@ -437,8 +452,10 @@ void Raft::InstallSnapshot(const raftRpcProctoc::InstallSnapshotRequest* args,
   }
   m_status = Follower;
   m_lastResetElectionTime = now();
-  // outdated snapshot
-  if (args->lastsnapshotincludeindex() <= m_lastSnapshotIncludeIndex) {
+  reply->set_term(m_currentTerm);
+  // outdated snapshot, or one that covers nothing this node has not already committed
+  if (args->lastsnapshotincludeindex() <= m_lastSnapshotIncludeIndex ||
+      args->lastsnapshotincludeindex() <= m_commitIndex) {
     //        DPrintf("[func-InstallSnapshot-rf{%v}] leader{%v}.LastSnapShotIncludeIndex{%v} <=
     //        rf{%v}.lastSnapshotIncludeIndex{%v} ", rf.me, args.LeaderId, args.LastSnapShotIncludeIndex, rf.me,
     //        rf.lastSnapshotIncludeIndex)
@@ -466,8 +483,7 @@ void Raft::InstallSnapshot(const raftRpcProctoc::InstallSnapshotRequest* args,
   msg.SnapshotTerm = args->lastsnapshotincludeterm();
   msg.SnapshotIndex = args->lastsnapshotincludeindex();
 
-  std::thread t(&Raft::pushMsgToKvServer, this, msg);  // 创建新线程并执行b函数，并传递参数
-  t.detach();
+  pushMsgToKvServer(msg);  // under m_mtx, so it is queued before any later entry
   //看下这里能不能再优化
   //    DPrintf("[func-InstallSnapshot-rf{%v}] receive snapshot from {%v} ,LastSnapShotIncludeIndex ={%v} ", rf.me,
   //    args.LeaderId, args.LastSnapShotIncludeIndex)
@@ -477,55 +493,7 @@ void Raft::InstallSnapshot(const raftRpcProctoc::InstallSnapshotRequest* args,
 
 void Raft::pushMsgToKvServer(ApplyMsg msg) { applyChan->Push(msg); }
 
-void Raft::leaderHearBeatTicker() {
-  while (true) {
-    //不是leader的话就没有必要进行后续操作，况且还要拿锁，很影响性能，目前是睡眠，后面再优化优化
-    while (m_status != Leader) {
-      usleep(1000 * HeartBeatTimeout);
-      // std::this_thread::sleep_for(std::chrono::milliseconds(HeartBeatTimeout));
-    }
-    static std::atomic<int32_t> atomicCount = 0;
-
-    std::chrono::duration<signed long int, std::ratio<1, 1000000000>> suitableSleepTime{};
-    std::chrono::system_clock::time_point wakeTime{};
-    {
-      std::lock_guard<std::mutex> lock(m_mtx);
-      wakeTime = now();
-      suitableSleepTime = std::chrono::milliseconds(HeartBeatTimeout) + m_lastResetHearBeatTime - wakeTime;
-    }
-
-    if (std::chrono::duration<double, std::milli>(suitableSleepTime).count() > 1) {
-      std::cout << atomicCount << "\033[1;35m leaderHearBeatTicker();函数设置睡眠时间为: "
-                << std::chrono::duration_cast<std::chrono::milliseconds>(suitableSleepTime).count() << " 毫秒\033[0m"
-                << std::endl;
-      // 获取当前时间点
-      auto start = std::chrono::steady_clock::now();
-
-      usleep(std::chrono::duration_cast<std::chrono::microseconds>(suitableSleepTime).count());
-      // std::this_thread::sleep_for(suitableSleepTime);
-
-      // 获取函数运行结束后的时间点
-      auto end = std::chrono::steady_clock::now();
-
-      // 计算时间差并输出结果（单位为毫秒）
-      std::chrono::duration<double, std::milli> duration = end - start;
-
-      // 使用ANSI控制序列将输出颜色修改为紫色
-      std::cout << atomicCount << "\033[1;35m leaderHearBeatTicker();函数实际睡眠时间为: " << duration.count()
-                << " 毫秒\033[0m" << std::endl;
-      ++atomicCount;
-    }
-
-    if (std::chrono::duration<double, std::milli>(m_lastResetHearBeatTime - wakeTime).count() > 0) {
-      //睡眠的这段时间有重置定时器，没有超时，再次睡眠
-      continue;
-    }
-    // DPrintf("[func-Raft::doHeartBeat()-Leader: {%d}] Leader的心跳定时器触发了\n", m_me);
-    doHeartBeat();
-  }
-}
-
-void Raft::leaderSendSnapShot(int server) {
+bool Raft::leaderSendSnapShot(int server) {
   m_mtx.lock();
   raftRpcProctoc::InstallSnapshotRequest args;
   args.set_leaderid(m_me);
@@ -540,10 +508,10 @@ void Raft::leaderSendSnapShot(int server) {
   m_mtx.lock();
   DEFER { m_mtx.unlock(); };
   if (!ok) {
-    return;
+    return false;
   }
   if (m_status != Leader || m_currentTerm != args.term()) {
-    return;  //中间释放过锁，可能状态已经改变了
+    return true;  //中间释放过锁，可能状态已经改变了
   }
   //	无论什么时候都要判断term
   if (reply.term() > m_currentTerm) {
@@ -553,38 +521,11 @@ void Raft::leaderSendSnapShot(int server) {
     m_status = Follower;
     persist();
     m_lastResetElectionTime = now();
-    return;
+    return true;
   }
-  m_matchIndex[server] = args.lastsnapshotincludeindex();
+  m_matchIndex[server] = std::max<int>(m_matchIndex[server], args.lastsnapshotincludeindex());
   m_nextIndex[server] = m_matchIndex[server] + 1;
-}
-
-void Raft::leaderUpdateCommitIndex() {
-  m_commitIndex = m_lastSnapshotIncludeIndex;
-  // for index := rf.commitIndex+1;index < len(rf.log);index++ {
-  // for index := rf.getLastIndex();index>=rf.commitIndex+1;index--{
-  for (int index = getLastLogIndex(); index >= m_lastSnapshotIncludeIndex + 1; index--) {
-    int sum = 0;
-    for (int i = 0; i < m_peers.size(); i++) {
-      if (i == m_me) {
-        sum += 1;
-        continue;
-      }
-      if (m_matchIndex[i] >= index) {
-        sum += 1;
-      }
-    }
-
-    //        !!!只有当前term有新提交的，才会更新commitIndex！！！！
-    // log.Printf("lastSSP:%d, index: %d, commitIndex: %d, lastIndex: %d",rf.lastSSPointIndex, index, rf.commitIndex,
-    // rf.getLastIndex())
-    if (sum >= m_peers.size() / 2 + 1 && getLogTermFromLogIndex(index) == m_currentTerm) {
-      m_commitIndex = index;
-      break;
-    }
-  }
-  //    DPrintf("[func-leaderUpdateCommitIndex()-rf{%v}] Leader %d(term%d) commitIndex
-  //    %d",rf.me,rf.me,rf.currentTerm,rf.commitIndex)
+  return true;
 }
 
 //进来前要保证logIndex是存在的，即≥rf.lastSnapshotIncludeIndex	，而且小于等于rf.getLastLogIndex()
@@ -817,110 +758,12 @@ bool Raft::sendRequestVote(int server, std::shared_ptr<raftRpcProctoc::RequestVo
       m_nextIndex[i] = lastLogIndex + 1;  //有效下标从1开始，因此要+1
       m_matchIndex[i] = 0;                //每换一个领导都是从0开始，见fig2
     }
-    std::thread t(&Raft::doHeartBeat, this);  //马上向其他节点宣告自己就是leader
-    t.detach();
+    m_sendNow.assign(m_peers.size(), true);  //马上向其他节点宣告自己就是leader
+    m_replicateCv.notify_all();
 
     persist();
   }
   return true;
-}
-
-bool Raft::sendAppendEntries(int server, std::shared_ptr<raftRpcProctoc::AppendEntriesArgs> args,
-                             std::shared_ptr<raftRpcProctoc::AppendEntriesReply> reply,
-                             std::shared_ptr<int> appendNums) {
-  //这个ok是网络是否正常通信的ok，而不是requestVote rpc是否投票的rpc
-  // 如果网络不通的话肯定是没有返回的，不用一直重试
-  // todo： paper中5.3节第一段末尾提到，如果append失败应该不断的retries ,直到这个log成功的被store
-  DPrintf("[func-Raft::sendAppendEntries-raft{%d}] leader 向节点{%d}发送AE rpc開始 ， args->entries_size():{%d}", m_me,
-          server, args->entries_size());
-  bool ok = m_peers[server]->AppendEntries(args.get(), reply.get());
-
-  if (!ok) {
-    DPrintf("[func-Raft::sendAppendEntries-raft{%d}] leader 向节点{%d}发送AE rpc失敗", m_me, server);
-    return ok;
-  }
-  DPrintf("[func-Raft::sendAppendEntries-raft{%d}] leader 向节点{%d}发送AE rpc成功", m_me, server);
-  if (reply->appstate() == Disconnected) {
-    return ok;
-  }
-  std::lock_guard<std::mutex> lg1(m_mtx);
-
-  //对reply进行处理
-  // 对于rpc通信，无论什么时候都要检查term
-  if (reply->term() > m_currentTerm) {
-    m_status = Follower;
-    m_currentTerm = reply->term();
-    m_votedFor = -1;
-    return ok;
-  } else if (reply->term() < m_currentTerm) {
-    DPrintf("[func -sendAppendEntries  rf{%d}]  节点：{%d}的term{%d}<rf{%d}的term{%d}\n", m_me, server, reply->term(),
-            m_me, m_currentTerm);
-    return ok;
-  }
-
-  if (m_status != Leader) {
-    //如果不是leader，那么就不要对返回的情况进行处理了
-    return ok;
-  }
-  // term相等
-
-  myAssert(reply->term() == m_currentTerm,
-           format("reply.Term{%d} != rf.currentTerm{%d}   ", reply->term(), m_currentTerm));
-  if (!reply->success()) {
-    //日志不匹配，正常来说就是index要往前-1，既然能到这里，第一个日志（idnex =
-    // 1）发送后肯定是匹配的，因此不用考虑变成负数 因为真正的环境不会知道是服务器宕机还是发生网络分区了
-    if (reply->updatenextindex() != -100) {
-      // todo:待总结，就算term匹配，失败的时候nextIndex也不是照单全收的，因为如果发生rpc延迟，leader的term可能从不符合term要求
-      //变得符合term要求
-      //但是不能直接赋值reply.UpdateNextIndex
-      DPrintf("[func -sendAppendEntries  rf{%d}]  返回的日志term相等，但是不匹配，回缩nextIndex[%d]：{%d}\n", m_me,
-              server, reply->updatenextindex());
-      m_nextIndex[server] = reply->updatenextindex();  //失败是不更新mathIndex的
-    }
-    //	怎么越写越感觉rf.nextIndex数组是冗余的呢，看下论文fig2，其实不是冗余的
-  } else {
-    *appendNums = *appendNums + 1;
-    DPrintf("---------------------------tmp------------------------- 節點{%d}返回true,當前*appendNums{%d}", server,
-            *appendNums);
-    // rf.matchIndex[server] = len(args.Entries) //只要返回一个响应就对其matchIndex应该对其做出反应，
-    //但是这么修改是有问题的，如果对某个消息发送了多遍（心跳时就会再发送），那么一条消息会导致n次上涨
-    m_matchIndex[server] = std::max(m_matchIndex[server], args->prevlogindex() + args->entries_size());
-    m_nextIndex[server] = m_matchIndex[server] + 1;
-    int lastLogIndex = getLastLogIndex();
-
-    myAssert(m_nextIndex[server] <= lastLogIndex + 1,
-             format("error msg:rf.nextIndex[%d] > lastLogIndex+1, len(rf.logs) = %d   lastLogIndex{%d} = %d", server,
-                    m_logs.size(), server, lastLogIndex));
-    if (*appendNums >= 1 + m_peers.size() / 2) {
-      //可以commit了
-      //两种方法保证幂等性，1.赋值为0 	2.上面≥改为==
-
-      *appendNums = 0;
-      // todo https://578223592-laughing-halibut-wxvpggvw69qh99q4.github.dev/ 不断遍历来统计rf.commitIndex
-      //改了好久！！！！！
-      // leader只有在当前term有日志提交的时候才更新commitIndex，因为raft无法保证之前term的Index是否提交
-      //只有当前term有日志提交，之前term的log才可以被提交，只有这样才能保证“领导人完备性{当选领导人的节点拥有之前被提交的所有log，当然也可能有一些没有被提交的}”
-      // rf.leaderUpdateCommitIndex()
-      if (args->entries_size() > 0) {
-        DPrintf("args->entries(args->entries_size()-1).logterm(){%d}   m_currentTerm{%d}",
-                args->entries(args->entries_size() - 1).logterm(), m_currentTerm);
-      }
-      if (args->entries_size() > 0 && args->entries(args->entries_size() - 1).logterm() == m_currentTerm) {
-        DPrintf(
-            "---------------------------tmp------------------------- 當前term有log成功提交，更新leader的m_commitIndex "
-            "from{%d} to{%d}",
-            m_commitIndex, args->prevlogindex() + args->entries_size());
-
-        m_commitIndex = std::max(m_commitIndex, args->prevlogindex() + args->entries_size());
-      }
-      myAssert(m_commitIndex <= lastLogIndex,
-               format("[func-sendAppendEntries,rf{%d}] lastLogIndex:%d  rf.commitIndex:%d\n", m_me, lastLogIndex,
-                      m_commitIndex));
-      // fmt.Printf("[func-sendAppendEntries,rf{%v}] len(rf.logs):%v  rf.commitIndex:%v\n", rf.me, len(rf.logs),
-      // rf.commitIndex)
-    }
-  }
-  return ok;
 }
 
 void Raft::AppendEntries(google::protobuf::RpcController* controller,
@@ -970,6 +813,7 @@ void Raft::Start(Op command, int* newLogIndex, int* newLogTerm, bool* isLeader) 
   DPrintf("[func-Start-rf{%d}]  lastLogIndex:%d,command:%s\n", m_me, lastLogIndex, &command);
   // rf.timer.Reset(10) //接收到命令后马上给follower发送,改成这样不知为何会出现问题，待修正 todo
   persist();
+  m_replicateCv.notify_all();
   *newLogIndex = newLogEntry.logindex();
   *newLogTerm = newLogEntry.logterm();
   *isLeader = true;
@@ -1011,6 +855,7 @@ void Raft::init(std::vector<std::shared_ptr<RaftRpcUtil>> peers, int me, std::sh
   m_lastSnapshotIncludeTerm = 0;
   m_lastResetElectionTime = now();
   m_lastResetHearBeatTime = now();
+  m_sendNow.assign(m_peers.size(), false);
 
   // initialize from state persisted before a crash
   readPersist(m_persister->ReadRaftState());
@@ -1027,11 +872,12 @@ void Raft::init(std::vector<std::shared_ptr<RaftRpcUtil>> peers, int me, std::sh
   m_ioManager = std::make_unique<monsoon::IOManager>(FIBER_THREAD_NUM, FIBER_USE_CALLER_THREAD);
 
   // start ticker fiber to start elections
-  // 启动三个循环定时器
-  // todo:原来是启动了三个线程，现在是直接使用了协程，三个函数中leaderHearBeatTicker
-  // 、electionTimeOutTicker执行时间是恒定的，applierTicker时间受到数据库响应延迟和两次apply之间请求数量的影响，这个随着数据量增多可能不太合理，最好其还是启用一个线程。
-  m_ioManager->scheduler([this]() -> void { this->leaderHearBeatTicker(); });
+  // The election timer runs on the fiber scheduler; each follower gets a replication thread,
+  // and applying committed entries has its own thread.
   m_ioManager->scheduler([this]() -> void { this->electionTimeOutTicker(); });
+  for (int i = 0; i < static_cast<int>(m_peers.size()); ++i) {
+    if (i != m_me) std::thread(&Raft::replicatorLoop, this, i).detach();
+  }
 
   std::thread t3(&Raft::applierTicker, this);
   t3.detach();

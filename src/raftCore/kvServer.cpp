@@ -75,92 +75,63 @@ void KvServer::ExecutePutOpOnKVDB(Op op) {
   DprintfKVDB();
 }
 
-// 处理来自clerk的Get RPC
-void KvServer::Get(const raftKVRpcProctoc::GetArgs *args, raftKVRpcProctoc::GetReply *reply) {
-  Op op;
-  op.Operation = "Get";
-  op.Key = args->key();
-  op.Value = "";
-  op.ClientId = args->clientid();
-  op.RequestId = args->requestid();
-
-  int raftIndex = -1;
-  int _ = -1;
+// Proposes op and returns at once. If this node is the leader, finish runs later with the entry
+// applied at that index, or with nullptr. Returns false (finish never runs) on a non-leader.
+bool KvServer::Submit(Op op, std::function<void(const Op *)> finish) {
+  std::function<void(const Op *)> replaced;
   bool isLeader = false;
-  m_raftNode->Start(op, &raftIndex, &_,
-                    &isLeader);  // raftIndex：raft预计的logIndex
-                                 // ，虽然是预计，但是正确情况下是准确的，op的具体内容对raft来说 是隔离的
-
-  if (!isLeader) {
-    reply->set_err(ErrWrongLeader);
-    return;
-  }
-
-  // create waitForCh
-  m_mtx.lock();
-
-  if (waitApplyCh.find(raftIndex) == waitApplyCh.end()) {
-    waitApplyCh.insert(std::make_pair(raftIndex, new LockQueue<Op>()));
-  }
-  auto chForRaftIndex = waitApplyCh[raftIndex];
-
-  m_mtx.unlock();  //直接解锁，等待任务执行完成，不能一直拿锁等待
-
-  // timeout
-  Op raftCommitOp;
-
-  if (!chForRaftIndex->timeOutPop(CONSENSUS_TIMEOUT, &raftCommitOp)) {
-    //        DPrintf("[GET TIMEOUT!!!]From Client %d (Request %d) To Server %d, key %v, raftIndex %d", args.ClientId,
-    //        args.RequestId, kv.me, op.Key, raftIndex)
-    // todo 2023年06月01日
-    int _ = -1;
-    bool isLeader = false;
-    m_raftNode->GetState(&_, &isLeader);
-
-    if (ifRequestDuplicate(op.ClientId, op.RequestId) && isLeader) {
-      //如果超时，代表raft集群不保证已经commitIndex该日志，但是如果是已经提交过的get请求，是可以再执行的。
-      // 不会违反线性一致性
-      std::string value;
-      bool exist = false;
-      ExecuteGetOpOnKVDB(op, &value, &exist);
-      if (exist) {
-        reply->set_err(OK);
-        reply->set_value(value);
-      } else {
-        reply->set_err(ErrNoKey);
-        reply->set_value("");
-      }
-    } else {
-      reply->set_err(ErrWrongLeader);  //返回这个，其实就是让clerk换一个节点重试
-    }
-  } else {
-    // raft已经提交了该command（op），可以正式开始执行了
-    //         DPrintf("[WaitChanGetRaftApplyMessage<--]Server %d , get Command <-- Index:%d , ClientId %d, RequestId
-    //         %d, Opreation %v, Key :%v, Value :%v", kv.me, raftIndex, op.ClientId, op.RequestId, op.Operation, op.Key,
-    //         op.Value)
-    // todo 这里还要再次检验的原因：感觉不用检验，因为leader只要正确的提交了，那么这些肯定是符合的
-    if (raftCommitOp.ClientId == op.ClientId && raftCommitOp.RequestId == op.RequestId) {
-      std::string value;
-      bool exist = false;
-      ExecuteGetOpOnKVDB(op, &value, &exist);
-      if (exist) {
-        reply->set_err(OK);
-        reply->set_value(value);
-      } else {
-        reply->set_err(ErrNoKey);
-        reply->set_value("");
-      }
-    } else {
-      reply->set_err(ErrWrongLeader);
-      //            DPrintf("[GET ] 不满足：raftCommitOp.ClientId{%v} == op.ClientId{%v} && raftCommitOp.RequestId{%v}
-      //            == op.RequestId{%v}", raftCommitOp.ClientId, op.ClientId, raftCommitOp.RequestId, op.RequestId)
+  {
+    // Held across Start so that the entry cannot be applied before the request is registered.
+    std::lock_guard<std::mutex> lg(m_pendingMtx);
+    int raftIndex = -1;
+    int term = -1;
+    m_raftNode->Start(op, &raftIndex, &term, &isLeader);
+    if (isLeader) {
+      auto &slot = m_pending[raftIndex];
+      replaced = std::move(slot.finish);  // left over from an earlier leadership
+      slot = {std::move(finish), std::chrono::steady_clock::now() + std::chrono::milliseconds(CONSENSUS_TIMEOUT)};
     }
   }
-  m_mtx.lock();  // todo 這個可以先弄一個defer，因爲刪除優先級並不高，先把rpc發回去更加重要
-  auto tmp = waitApplyCh[raftIndex];
-  waitApplyCh.erase(raftIndex);
-  delete tmp;
-  m_mtx.unlock();
+  if (replaced) {
+    replaced(nullptr);
+  }
+  return isLeader;
+}
+
+void KvServer::CompletePending(int raftIndex, const Op &op) {
+  std::function<void(const Op *)> finish;
+  {
+    std::lock_guard<std::mutex> lg(m_pendingMtx);
+    auto it = m_pending.find(raftIndex);
+    if (it == m_pending.end()) {
+      return;
+    }
+    finish = std::move(it->second.finish);
+    m_pending.erase(it);
+  }
+  finish(&op);
+}
+
+void KvServer::ExpirePendingLoop() {
+  while (true) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::vector<std::function<void(const Op *)>> expired;
+    {
+      std::lock_guard<std::mutex> lg(m_pendingMtx);
+      const auto current = std::chrono::steady_clock::now();
+      for (auto it = m_pending.begin(); it != m_pending.end();) {
+        if (it->second.deadline <= current) {
+          expired.push_back(std::move(it->second.finish));
+          it = m_pending.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+    for (auto &finish : expired) {
+      finish(nullptr);
+    }
+  }
 }
 
 void KvServer::GetCommandFromRaft(ApplyMsg message) {
@@ -193,8 +164,8 @@ void KvServer::GetCommandFromRaft(ApplyMsg message) {
     //如果raft的log太大（大于指定的比例）就把制作快照
   }
 
-  // Send message to the chan of op.ClientId
-  SendMessageToWaitChan(op, message.CommandIndex);
+  // Reply to the client request waiting on this index, if any
+  CompletePending(message.CommandIndex, op);
 }
 
 bool KvServer::ifRequestDuplicate(std::string ClientId, int RequestId) {
@@ -204,78 +175,6 @@ bool KvServer::ifRequestDuplicate(std::string ClientId, int RequestId) {
     // todo :不存在这个client就创建
   }
   return RequestId <= m_lastRequestId[ClientId];
-}
-
-// get和put//append執行的具體細節是不一樣的
-// PutAppend在收到raft消息之後執行，具體函數裏面只判斷冪等性（是否重複）
-// get函數收到raft消息之後在，因爲get無論是否重複都可以再執行
-void KvServer::PutAppend(const raftKVRpcProctoc::PutAppendArgs *args, raftKVRpcProctoc::PutAppendReply *reply) {
-  Op op;
-  op.Operation = args->op();
-  op.Key = args->key();
-  op.Value = args->value();
-  op.ClientId = args->clientid();
-  op.RequestId = args->requestid();
-  int raftIndex = -1;
-  int _ = -1;
-  bool isleader = false;
-
-  m_raftNode->Start(op, &raftIndex, &_, &isleader);
-
-  if (!isleader) {
-    DPrintf(
-        "[func -KvServer::PutAppend -kvserver{%d}]From Client %s (Request %d) To Server %d, key %s, raftIndex %d , but "
-        "not leader",
-        m_me, &args->clientid(), args->requestid(), m_me, &op.Key, raftIndex);
-
-    reply->set_err(ErrWrongLeader);
-    return;
-  }
-  DPrintf(
-      "[func -KvServer::PutAppend -kvserver{%d}]From Client %s (Request %d) To Server %d, key %s, raftIndex %d , is "
-      "leader ",
-      m_me, &args->clientid(), args->requestid(), m_me, &op.Key, raftIndex);
-  m_mtx.lock();
-  if (waitApplyCh.find(raftIndex) == waitApplyCh.end()) {
-    waitApplyCh.insert(std::make_pair(raftIndex, new LockQueue<Op>()));
-  }
-  auto chForRaftIndex = waitApplyCh[raftIndex];
-
-  m_mtx.unlock();  //直接解锁，等待任务执行完成，不能一直拿锁等待
-
-  // timeout
-  Op raftCommitOp;
-
-  if (!chForRaftIndex->timeOutPop(CONSENSUS_TIMEOUT, &raftCommitOp)) {
-    DPrintf(
-        "[func -KvServer::PutAppend -kvserver{%d}]TIMEOUT PUTAPPEND !!!! Server %d , get Command <-- Index:%d , "
-        "ClientId %s, RequestId %s, Opreation %s Key :%s, Value :%s",
-        m_me, m_me, raftIndex, &op.ClientId, op.RequestId, &op.Operation, &op.Key, &op.Value);
-
-    if (ifRequestDuplicate(op.ClientId, op.RequestId)) {
-      reply->set_err(OK);  // 超时了,但因为是重复的请求，返回ok，实际上就算没有超时，在真正执行的时候也要判断是否重复
-    } else {
-      reply->set_err(ErrWrongLeader);  ///这里返回这个的目的让clerk重新尝试
-    }
-  } else {
-    DPrintf(
-        "[func -KvServer::PutAppend -kvserver{%d}]WaitChanGetRaftApplyMessage<--Server %d , get Command <-- Index:%d , "
-        "ClientId %s, RequestId %d, Opreation %s, Key :%s, Value :%s",
-        m_me, m_me, raftIndex, &op.ClientId, op.RequestId, &op.Operation, &op.Key, &op.Value);
-    if (raftCommitOp.ClientId == op.ClientId && raftCommitOp.RequestId == op.RequestId) {
-      //可能发生leader的变更导致日志被覆盖，因此必须检查
-      reply->set_err(OK);
-    } else {
-      reply->set_err(ErrWrongLeader);
-    }
-  }
-
-  m_mtx.lock();
-
-  auto tmp = waitApplyCh[raftIndex];
-  waitApplyCh.erase(raftIndex);
-  delete tmp;
-  m_mtx.unlock();
 }
 
 void KvServer::ReadRaftApplyCommandLoop() {
@@ -321,24 +220,6 @@ void KvServer::ReadSnapShotToInstall(std::string snapshot) {
   //    }
 }
 
-bool KvServer::SendMessageToWaitChan(const Op &op, int raftIndex) {
-  std::lock_guard<std::mutex> lg(m_mtx);
-  DPrintf(
-      "[RaftApplyMessageSendToWaitChan--> raftserver{%d}] , Send Command --> Index:{%d} , ClientId {%d}, RequestId "
-      "{%d}, Opreation {%v}, Key :{%v}, Value :{%v}",
-      m_me, raftIndex, &op.ClientId, op.RequestId, &op.Operation, &op.Key, &op.Value);
-
-  if (waitApplyCh.find(raftIndex) == waitApplyCh.end()) {
-    return false;
-  }
-  waitApplyCh[raftIndex]->Push(op);
-  DPrintf(
-      "[RaftApplyMessageSendToWaitChan--> raftserver{%d}] , Send Command --> Index:{%d} , ClientId {%d}, RequestId "
-      "{%d}, Opreation {%v}, Key :{%v}, Value :{%v}",
-      m_me, raftIndex, &op.ClientId, op.RequestId, &op.Operation, &op.Key, &op.Value);
-  return true;
-}
-
 void KvServer::IfNeedToSendSnapShotCommand(int raftIndex, int proportion) {
   if (m_raftNode->GetRaftStateSize() > m_maxRaftState / 10.0) {
     // Send SnapShot Command
@@ -364,14 +245,54 @@ std::string KvServer::MakeSnapShot() {
 
 void KvServer::PutAppend(google::protobuf::RpcController *controller, const ::raftKVRpcProctoc::PutAppendArgs *request,
                          ::raftKVRpcProctoc::PutAppendReply *response, ::google::protobuf::Closure *done) {
-  KvServer::PutAppend(request, response);
-  done->Run();
+  Op op;
+  op.Operation = request->op();
+  op.Key = request->key();
+  op.Value = request->value();
+  op.ClientId = request->clientid();
+  op.RequestId = request->requestid();
+
+  const std::string clientId = op.ClientId;
+  const int requestId = op.RequestId;
+  auto finish = [this, response, done, clientId, requestId](const Op *applied) {
+    // A new leader may have put a different command at this index.
+    const bool ok = applied ? applied->ClientId == clientId && applied->RequestId == requestId
+                            : ifRequestDuplicate(clientId, requestId);
+    response->set_err(ok ? OK : ErrWrongLeader);
+    done->Run();
+  };
+  if (!Submit(op, finish)) {
+    response->set_err(ErrWrongLeader);
+    done->Run();
+  }
 }
 
 void KvServer::Get(google::protobuf::RpcController *controller, const ::raftKVRpcProctoc::GetArgs *request,
                    ::raftKVRpcProctoc::GetReply *response, ::google::protobuf::Closure *done) {
-  KvServer::Get(request, response);
-  done->Run();
+  Op op;
+  op.Operation = "Get";
+  op.Key = request->key();
+  op.Value = "";
+  op.ClientId = request->clientid();
+  op.RequestId = request->requestid();
+
+  auto finish = [this, op, response, done](const Op *applied) {
+    if (applied && applied->ClientId == op.ClientId && applied->RequestId == op.RequestId) {
+      // Runs on the apply thread, so the value is read at exactly this entry's position in the log.
+      std::string value;
+      bool exist = false;
+      ExecuteGetOpOnKVDB(op, &value, &exist);
+      response->set_err(exist ? OK : ErrNoKey);
+      response->set_value(value);
+    } else {
+      response->set_err(ErrWrongLeader);
+    }
+    done->Run();
+  };
+  if (!Submit(op, finish)) {
+    response->set_err(ErrWrongLeader);
+    done->Run();
+  }
 }
 
 KvServer::KvServer(int me, int maxraftstate, std::string nodeInforFileName, short port) : m_skipList(6) {
@@ -438,13 +359,13 @@ KvServer::KvServer(int me, int maxraftstate, std::string nodeInforFileName, shor
   // You may need initialization code here.
   // m_kvDB; //kvdb初始化
   m_skipList;
-  waitApplyCh;
   m_lastRequestId;
   m_lastSnapShotRaftLogIndex = 0;  // todo:感覺這個函數沒什麼用，不如直接調用raft節點中的snapshot值？？？
   auto snapshot = persister->ReadSnapshot();
   if (!snapshot.empty()) {
     ReadSnapShotToInstall(snapshot);
   }
+  std::thread(&KvServer::ExpirePendingLoop, this).detach();
   std::thread t2(&KvServer::ReadRaftApplyCommandLoop, this);  //马上向其他节点宣告自己就是leader
   t2.join();  //由於ReadRaftApplyCommandLoop一直不會結束，达到一直卡在这的目的
 }

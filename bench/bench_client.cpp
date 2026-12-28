@@ -44,7 +44,6 @@ static int findLeader(const std::string& config, int nodes);
 static int runLoad(const std::string& config, int clients, int warmupSeconds, int measureSeconds,
                    const std::vector<pid_t>& pids) {
   std::vector<std::unique_ptr<Worker>> workers;
-  // Built one after another: client IDs come from unseeded rand(), which only differs within one process.
   for (int i = 0; i < clients; ++i) {
     auto worker = std::make_unique<Worker>();
     worker->clerk = std::make_unique<Clerk>();

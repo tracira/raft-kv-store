@@ -57,7 +57,18 @@ class KvServer : raftKVRpcProctoc::kvServerRpc {
  public:
   KvServer() = delete;
 
-  KvServer(int me, int maxraftstate, std::string nodeInforFileName, short port);
+  // onReady, if given, runs once Raft has started. The constructor itself never returns.
+  KvServer(int me, int maxraftstate, std::string nodeInforFileName, short port,
+           std::function<void(KvServer *)> onReady = nullptr);
+
+  RaftView InspectRaft(int maxEntries) { return m_raftNode->Inspect(maxEntries); }
+
+  // visit(key, value, towerHeight) for every stored pair, in key order.
+  template <class F>
+  void InspectData(F visit) {
+    std::lock_guard<std::mutex> lg(m_mtx);
+    m_skipList.for_each(visit);
+  }
 
   void StartKVServer();
 

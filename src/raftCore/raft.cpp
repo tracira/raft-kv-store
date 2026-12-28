@@ -432,6 +432,17 @@ void Raft::GetState(int* term, bool* isLeader) {
   *isLeader = (m_status == Leader);
 }
 
+RaftView Raft::Inspect(int maxEntries) {
+  std::lock_guard<std::mutex> lock(m_mtx);
+  RaftView view{m_currentTerm,   m_votedFor,        static_cast<int>(m_status),
+                m_commitIndex,   m_lastApplied,     getLastLogIndex(),
+                m_lastSnapshotIncludeIndex,         m_lastSnapshotIncludeTerm,
+                m_matchIndex,    m_nextIndex,       {}};
+  const int count = std::min<int>(maxEntries, m_logs.size());
+  view.tail.assign(m_logs.end() - count, m_logs.end());
+  return view;
+}
+
 void Raft::InstallSnapshot(const raftRpcProctoc::InstallSnapshotRequest* args,
                            raftRpcProctoc::InstallSnapshotResponse* reply) {
   m_mtx.lock();

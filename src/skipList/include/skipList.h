@@ -115,6 +115,13 @@ class SkipList {
   //递归删除节点
   void clear(Node<K, V> *);
   int size();
+  // Level-0 walk: f(key, value, number of levels the node is linked into). Caller synchronizes.
+  template <class F>
+  void for_each(F f) {
+    for (Node<K, V> *n = _header->forward[0]; n != nullptr; n = n->forward[0]) {
+      f(n->get_key(), n->get_value(), n->node_level + 1);
+    }
+  }
 
  private:
   void get_key_value_from_string(const std::string &str, std::string *key, std::string *value);

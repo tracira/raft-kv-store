@@ -1,0 +1,6 @@
+download
+.git
+build
+bin
+lib
+**/.DS_Store

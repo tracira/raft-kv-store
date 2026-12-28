@@ -11,6 +11,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 #include <cerrno>
+#include <random>
 #include <string>
 #include <vector>
 #include "kvServerRPC.pb.h"
@@ -24,7 +25,8 @@ class Clerk {
   int m_recentLeaderId;  //只是有可能是领导
 
   std::string Uuid() {
-    return std::to_string(rand()) + std::to_string(rand()) + std::to_string(rand()) + std::to_string(rand());
+    std::random_device rd;  // not rand(): unseeded, it gives every process the same ids
+    return std::to_string(rd()) + "-" + std::to_string(rd()) + "-" + std::to_string(rd()) + "-" + std::to_string(rd());
   }  //用于返回随机的clientId
 
   //    MakeClerk  todo

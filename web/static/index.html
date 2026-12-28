@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Raft KV: data kept on three servers</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="wrap">
+      <span class="mark">Triple Copy<i>.</i></span>
+      <nav>
+        <a href="#io">Try it</a>
+        <a href="#log">History</a>
+        <a href="#skip">Stored data</a>
+        <a href="#load">Speed test</a>
+      </nav>
+      <span class="link" id="link">Connecting</span>
+      <button class="btn ghost small" id="reset" type="button">Start over</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="wrap">
+        <p class="eyebrow" id="eyebrow">Three servers, live</p>
+        <h1 id="headline">Starting up<i>.</i></h1>
+        <p id="subline">This takes about 10 seconds.</p>
+        <ol class="guide" id="guide">
+          <li data-step="save"><h3>Save something</h3><p>A short note, stored on all three.</p><button class="btn" type="button">Save “city = Hangzhou”</button></li>
+          <li data-step="freeze"><h3>Break a server</h3><p>Freeze the one in charge.</p><button class="btn" type="button">Freeze it</button></li>
+          <li data-step="check"><h3>Look again</h3><p>Is your note still there?</p><button class="btn" type="button">Look it up</button></li>
+          <li data-step="wake"><h3>Bring it back</h3><p>It catches up by itself.</p><button class="btn" type="button">Wake it up</button></li>
+        </ol>
+        <div id="stage">
+          <div class="cards" id="nodes" aria-label="Servers"></div>
+          <div id="flights" aria-hidden="true"></div>
+        </div>
+        <p class="note">Moving dots show real messages between servers, slowed down. A server you shut down stays off until you start over.</p>
+      </div>
+    </section>
+
+    <section id="log">
+      <div class="wrap">
+        <div class="head">
+          <h2>History</h2>
+          <p>Every request in order. Each server keeps its own copy. Left of the orange line is safely saved.</p>
+        </div>
+        <div class="panel">
+          <div class="ledger" id="ledger"></div>
+          <p class="detail" id="entry">Tap a box to see what it was.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="io" class="band">
+      <div class="wrap split">
+      <div class="panel">
+        <div class="head">
+          <h2>Try it yourself</h2>
+        </div>
+        <form id="form" autocomplete="off">
+          <fieldset class="ops">
+            <legend class="sr">Operation</legend>
+            <label><input type="radio" name="op" value="Put" checked><span>Save</span></label>
+            <label><input type="radio" name="op" value="Get"><span>Look up</span></label>
+            <label><input type="radio" name="op" value="Append"><span>Add to end</span></label>
+          </fieldset>
+          <label class="field">Name<input name="key" maxlength="64" required placeholder="city" autocapitalize="off" spellcheck="false"></label>
+          <label class="field" id="valueField">Content<input name="value" maxlength="256" placeholder="Hangzhou" autocapitalize="off" spellcheck="false"></label>
+          <p class="note" id="appendNote" hidden>Adds your text after what is already saved.</p>
+          <button class="go" type="submit">Go</button>
+        </form>
+      </div>
+      <div class="panel">
+        <h3>What happened</h3>
+        <ol class="history" id="history"><li class="empty">Nothing yet.</li></ol>
+      </div>
+      </div>
+    </section>
+
+    <section id="skip">
+      <div class="wrap">
+      <div class="head">
+<h2>Stored data</h2>
+        <p>Each column is one note on server <span class="pick" id="pick"></span>. The extra squares are shortcuts that make searching faster.</p>
+      </div>
+      <div class="panel">
+      <div class="towers" id="towers"></div>
+      <p class="detail" id="keyDetail"></p>
+      </div>
+      </div>
+    </section>
+
+    <section class="band">
+      <div class="wrap split">
+      <div>
+        <h2>Who was in charge</h2>
+        <div class="terms" id="terms"></div>
+      </div>
+      <div>
+        <h3>What the servers did</h3>
+        <ol class="events" id="events"></ol>
+      </div>
+      </div>
+    </section>
+
+    <section id="load" class="deep">
+      <div class="wrap">
+      <div class="head">
+        <h2>Speed test</h2>
+        <p>Many users saving and looking up at once, for 8 seconds.</p>
+      </div>
+      <div class="runs">
+        <span>Users at once</span>
+        <button type="button" data-clients="1">1</button><button type="button" data-clients="4">4</button><button type="button" data-clients="16">16</button><button type="button" data-clients="64">64</button>
+        <span id="loadState" role="status"></span>
+      </div>
+      <figure class="rate">
+        <figcaption><span>Requests safely saved per second</span><b id="rateNow">0</b></figcaption>
+        <svg id="rate" viewBox="0 0 1000 110" preserveAspectRatio="none" aria-hidden="true"><path class="area"/><path class="stroke"/></svg>
+      </figure>
+      <div class="split">
+        <div>
+          <h3>Your results</h3>
+          <table class="bench">
+            <thead><tr><th class="n">Users</th><th class="n">Per second</th><th class="n">Typical wait (ms)</th><th class="n">Slowest (ms)</th><th class="n">Wrong answers</th></tr></thead>
+            <tbody id="measured"><tr><td colspan="5" class="empty">No runs yet.</td></tr></tbody>
+          </table>
+        </div>
+        <div>
+          <h3>Earlier results <small>from the project notes</small></h3>
+          <table class="bench">
+            <thead><tr><th class="n">Users</th><th class="n">Per second</th><th class="n">Typical wait (ms)</th><th class="n">Slowest (ms)</th></tr></thead>
+            <tbody>
+              <tr><td class="n">1</td><td class="n">1513</td><td class="n">0.6</td><td class="n">2.1</td></tr>
+              <tr><td class="n">4</td><td class="n">2274</td><td class="n">1.6</td><td class="n">5.1</td></tr>
+              <tr><td class="n">16</td><td class="n">2484</td><td class="n">6.5</td><td class="n">8.0</td></tr>
+              <tr><td class="n">64</td><td class="n">2261</td><td class="n">28.5</td><td class="n">43.8</td></tr>
+            </tbody>
+          </table>
+          <p class="note">Measured with different settings, so don’t compare directly.</p>
+        </div>
+      </div>
+      </div>
+    </section>
+  </main>
+
+  <footer><div class="wrap">Everything here is live from three real server programs on this computer. Nothing is faked.</div></footer>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -50,4 +50,5 @@ Every run: 0 stale reads, 0 stuck clients, 2/3 nodes alive, about 40,000 operati
 - One run per load level. The 1-client figure was 1704 ops/s in a shorter trial run and 1513 in the full run.
 - State is not fsynced, and a restarted node still loses its persisted state.
 - The stale-read check is a sanity check, not a linearizability proof.
-- Client IDs still come from unseeded `rand()`; the load generator avoids collisions by using one process.
+- At the time of these runs client IDs came from unseeded `rand()` (since fixed); the load generator
+  avoided collisions by using one process.

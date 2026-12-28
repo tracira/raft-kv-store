@@ -23,7 +23,10 @@ void KvServer::ExecuteAppendOpOnKVDB(Op op) {
   // }
   m_mtx.lock();
 
-  m_skipList.insert_set_element(op.Key, op.Value);
+  std::string value;  // stays empty if the key is new
+  m_skipList.search_element(op.Key, value);
+  value += op.Value;
+  m_skipList.insert_set_element(op.Key, value);
 
   // if (m_kvDB.find(op.Key) != m_kvDB.end()) {
   //     m_kvDB[op.Key] = m_kvDB[op.Key] + op.Value;
@@ -295,7 +298,9 @@ void KvServer::Get(google::protobuf::RpcController *controller, const ::raftKVRp
   }
 }
 
-KvServer::KvServer(int me, int maxraftstate, std::string nodeInforFileName, short port) : m_skipList(6) {
+KvServer::KvServer(int me, int maxraftstate, std::string nodeInforFileName, short port,
+                   std::function<void(KvServer *)> onReady)
+    : m_skipList(6) {
   std::shared_ptr<Persister> persister = std::make_shared<Persister>(me);
 
   m_me = me;
@@ -366,6 +371,7 @@ KvServer::KvServer(int me, int maxraftstate, std::string nodeInforFileName, shor
     ReadSnapShotToInstall(snapshot);
   }
   std::thread(&KvServer::ExpirePendingLoop, this).detach();
+  if (onReady) onReady(this);
   std::thread t2(&KvServer::ReadRaftApplyCommandLoop, this);  //马上向其他节点宣告自己就是leader
   t2.join();  //由於ReadRaftApplyCommandLoop一直不會結束，达到一直卡在这的目的
 }

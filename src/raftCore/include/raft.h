@@ -32,6 +32,14 @@ constexpr int Voted = 1;   //本轮已经投过票了
 constexpr int Expire = 2;  //投票（消息、竞选者）过期
 constexpr int Normal = 3;
 
+// Read-only copy of a node's state, taken under the Raft lock. Used by web/node.cpp.
+struct RaftView {
+  int term, votedFor, role;  // role: 0 follower, 1 candidate, 2 leader
+  int commitIndex, lastApplied, lastLogIndex, snapshotIndex, snapshotTerm;
+  std::vector<int> matchIndex, nextIndex;
+  std::vector<raftRpcProctoc::LogEntry> tail;  // newest entries still in the log
+};
+
 class Raft : public raftRpcProctoc::raftRpc {
  private:
   std::mutex m_mtx;
@@ -74,6 +82,7 @@ class Raft : public raftRpcProctoc::raftRpc {
   std::unique_ptr<monsoon::IOManager> m_ioManager = nullptr;
 
  public:
+  RaftView Inspect(int maxEntries);
   void AppendEntries1(const raftRpcProctoc::AppendEntriesArgs *args, raftRpcProctoc::AppendEntriesReply *reply);
   void applierTicker();
   bool CondInstallSnapshot(int lastIncludedTerm, int lastIncludedIndex, std::string snapshot);
